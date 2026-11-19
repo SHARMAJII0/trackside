@@ -23,6 +23,20 @@ export default defineConfig(({ mode }) => {
           orientation: 'portrait',
           start_url: base,
           scope: base,
+          shortcuts: [
+            {
+              name: 'Start a drive',
+              short_name: 'Drive',
+              url: `${base}#/drive`,
+              icons: [{ src: 'icon-192.png', sizes: '192x192', type: 'image/png' }]
+            },
+            {
+              name: 'Log a fill-up',
+              short_name: 'Fuel',
+              url: `${base}#/addfill`,
+              icons: [{ src: 'icon-192.png', sizes: '192x192', type: 'image/png' }]
+            }
+          ],
           icons: [
             { src: 'icon-192.png', sizes: '192x192', type: 'image/png' },
             { src: 'icon-512.png', sizes: '512x512', type: 'image/png' },
@@ -33,6 +47,20 @@ export default defineConfig(({ mode }) => {
           globPatterns: ['**/*.{js,css,html,svg,png,woff2}'],
           navigateFallback: 'index.html',
           cleanupOutdatedCaches: true,
+          runtimeCaching: [
+            {
+              urlPattern: /^https:\/\/[abc]\.tile\.openstreetmap\.org\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'osm-tiles',
+                expiration: {
+                  maxEntries: 600,
+                  maxAgeSeconds: 60 * 60 * 24 * 30
+                },
+                cacheableResponse: { statuses: [0, 200] }
+              }
+            }
+          ],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024
         }
       })

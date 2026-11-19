@@ -14,6 +14,9 @@ export function Settings() {
   const [clearOpen, setClearOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [persisted, setPersisted] = useState<boolean | null>(null);
+  const standalone =
+    window.matchMedia('(display-mode: standalone)').matches ||
+    (navigator as Navigator & { standalone?: boolean }).standalone === true;
 
   useEffect(() => {
     if (!navigator.storage?.persisted) return;
@@ -112,6 +115,15 @@ export function Settings() {
             </button>
           )}
         </div>
+        {!standalone && (
+          <div className="note-box">
+            <h3>Install on your phone</h3>
+            <p>
+              Android: browser menu → <strong>Install app</strong>. iPhone/iPad: Share → <strong>Add to Home Screen</strong>. Installed
+              mode gets a full-screen app and keeps the screen awake while recording.
+            </p>
+          </div>
+        )}
       </Card>
 
       <Card title="Backup">
