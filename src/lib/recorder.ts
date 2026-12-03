@@ -14,6 +14,7 @@ import {
 export interface LivePoint {
   lat: number;
   lng: number;
+  speed?: number;
 }
 
 export interface RecorderSnapshot {
@@ -69,7 +70,7 @@ let wake: any = null;
 
 function pushPoint(point: TrackPoint): void {
   allPoints.push(point);
-  mapPoints.push({ lat: point.lat, lng: point.lng });
+  mapPoints.push({ lat: point.lat, lng: point.lng, speed: point.speed * 3.6 });
   pending.push(point);
   if (pending.length >= 40) void flushPoints();
 }
@@ -183,7 +184,7 @@ function beginSession(tripId: string, startTs: number, points: TrackPoint[], ini
   currentTripId = tripId;
   startedAt = startTs;
   allPoints = [...points];
-  mapPoints = points.map((p) => ({ lat: p.lat, lng: p.lng }));
+  mapPoints = points.map((p) => ({ lat: p.lat, lng: p.lng, speed: p.speed * 3.6 }));
   pending = [];
   state = initialState;
   setSnap({

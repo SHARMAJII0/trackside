@@ -3,6 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db, uid } from '../lib/db';
 import { useApp } from '../state';
 import { Card, Field, Icon, PageHead, PhotoField, Spinner } from '../components/UI';
+import { CropModal } from '../components/CropModal';
 import { fmtDateTime, fmtMileage, fmtMoney } from '../lib/format';
 import { readBill, readOdometer, type BillFields } from '../lib/ocr';
 
@@ -64,6 +65,7 @@ export function AddFill() {
   const [warnings, setWarnings] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [cropTarget, setCropTarget] = useState<'odo' | 'bill' | null>(null);
 
   const edited = useRef<Set<string>>(new Set());
   const odoRaw = useRef('');
@@ -107,6 +109,8 @@ export function AddFill() {
   }, [fills, isFull, odo, litres]);
 
   const maxOdo = fills.reduce((max, f) => Math.max(max, f.odo), 0);
+  // The last known reading helps the scanner reject a missing leading digit.
+  const knownOdo = Math.max(maxOdo, Math.round(vehicle?.initialOdo ?? 0));
   const lowerThanLast = Number(odo) > 0 && maxOdo > 0 && Number(odo) < maxOdo;
 
   if (!vehicle) return null;
@@ -245,7 +249,7 @@ export function AddFill() {
     setOdoStatus('Starting scanner…');
     setScanMessage(null);
     try {
-      const result = await readOdometer(blob, setOdoStatus);
+      const result = await readOdometer(blob, setOdoStatus, { known: knownOdo });
       const value = result.value;
       odoRaw.current = result.text;
       odoConfRef.current = result.confidence;
@@ -548,10 +552,12 @@ export function AddFill() {
             )}
             {error && <div className="alert error">{error}</div>}
 
-            <button type="button" className="btn primary block lg" onClick={() => void save()} disabled={saving}>
-              <Icon name="check" size={18} />
-              {saving ? 'Saving…' : 'Save fill-up'}
-            </button>
+            <div className="save-bar">
+              <button type="button" className="btn primary block lg" onClick={() => void save()} disabled={saving}>
+                <Icon name="check" size={18} />
+                {saving ? 'Saving…' : 'Save fill-up'}
+              </button>
+            </div>
           </Card>
         </div>
 
@@ -642,7 +648,7 @@ export function AddFill() {
             <PhotoField
               label="Odometer"
               blob={odoPhoto}
-              disabled={Boolean(busy.odo)}
+              disabled={ocrBusy}
               onChange={(blob) => {
                 setOdoPhoto(blob);
                 if (blob) {
@@ -662,12 +668,29 @@ export function AddFill() {
                 <Icon name="camera" size={16} />
                 Read again
               </button>
+              <button
+                type="button"
+                className="btn ghost sm"
+                onClick={() => setCropTarget('odo')}
+                disabled={!odoPhoto || ocrBusy}
+              >
+                <Icon name="crop" size={16} />
+                Crop
+              </button>
             </div>
-            <p className="muted small">Straight-on, close and well lit works best. Always check the number.</p>
+            <p className="muted small">
+              Fill the frame with the digits, or tap Crop to select just the odometer. Straight-on and well lit reads best.
+            </p>
             {odoStatus && (
               <div className="ocr-status" role="status">
                 {busy.odo ? <Spinner label={odoStatus} /> : <span>{odoStatus}</span>}
               </div>
+            )}
+            {odoRaw.current && (
+              <details className="ocr-details">
+                <summary>What the scanner saw</summary>
+                <pre className="ocr-raw">{odoRaw.current}</pre>
+              </details>
             )}
           </Card>
 
@@ -675,7 +698,7 @@ export function AddFill() {
             <PhotoField
               label="Fuel bill"
               blob={billPhoto}
-              disabled={Boolean(busy.bill)}
+              disabled={ocrBusy}
               onChange={(blob) => {
                 setBillPhoto(blob);
                 if (blob) {
@@ -695,14 +718,29 @@ export function AddFill() {
                 <Icon name="camera" size={16} />
                 Read again
               </button>
+              <button
+                type="button"
+                className="btn ghost sm"
+                onClick={() => setCropTarget('bill')}
+                disabled={!billPhoto || ocrBusy}
+              >
+                <Icon name="crop" size={16} />
+                Crop
+              </button>
             </div>
             <p className="muted small">
-              Keep the whole bill in frame. The scanner fills date/time, litres, total, rate and station when it can.
+              Keep the bill flat and in frame. If a value is missed, tap Crop and select just the bill table.
             </p>
             {billStatus && (
               <div className="ocr-status" role="status">
                 {busy.bill ? <Spinner label={billStatus} /> : <span>{billStatus}</span>}
               </div>
+            )}
+            {billRaw.current && (
+              <details className="ocr-details">
+                <summary>What the scanner saw</summary>
+                <pre className="ocr-raw">{billRaw.current}</pre>
+              </details>
             )}
           </Card>
 
@@ -719,6 +757,27 @@ export function AddFill() {
           )}
         </div>
       </div>
+
+      <CropModal
+        open={cropTarget === 'odo'}
+        blob={odoPhoto}
+        title="Crop odometer photo"
+        onClose={() => setCropTarget(null)}
+        onApply={(cropped) => {
+          setOdoPhoto(cropped);
+          void scanOdometer(cropped);
+        }}
+      />
+      <CropModal
+        open={cropTarget === 'bill'}
+        blob={billPhoto}
+        title="Crop fuel bill"
+        onClose={() => setCropTarget(null)}
+        onApply={(cropped) => {
+          setBillPhoto(cropped);
+          void scanBill(cropped);
+        }}
+      />
     </div>
   );
 }

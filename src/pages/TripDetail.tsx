@@ -13,7 +13,10 @@ export function TripDetail({ id }: { id: string }) {
   const trip = useLiveQuery(() => db.trips.get(id), [id]);
   const points = useLiveQuery(async () => {
     const rows = await db.points.where('tripId').equals(id).toArray();
-    return rows.sort((a, b) => a.t - b.t).map((p) => ({ lat: p.lat, lng: p.lng }));
+    return rows
+      .sort((a, b) => a.t - b.t)
+      .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng))
+      .map((p) => ({ lat: p.lat, lng: p.lng, speed: p.speed * 3.6, t: p.t }));
   }, [id]) ?? [];
   const stops = useLiveQuery(async () => {
     const rows = await db.stops.where('tripId').equals(id).toArray();
@@ -108,6 +111,22 @@ export function TripDetail({ id }: { id: string }) {
           stops={stops.map((s) => ({ lat: s.lat, lng: s.lng, label: s.place || 'Stop', dwellS: s.dwellS }))}
           height={340}
           className="card-padless"
+          overlay={
+            <div className="map-stats">
+              <div>
+                <span>Distance</span>
+                <strong>{fmtDistance(trip.distanceKm)}</strong>
+              </div>
+              <div>
+                <span>Moving</span>
+                <strong>{fmtDuration(trip.movingS)}</strong>
+              </div>
+              <div>
+                <span>Avg</span>
+                <strong>{Math.round(trip.movingAvg)} km/h</strong>
+              </div>
+            </div>
+          }
         />
       ) : (
         <Card>
