@@ -1,3 +1,5 @@
+import { loadImage } from './photo';
+
 declare global {
   interface Window {
     Tesseract?: any;
@@ -29,7 +31,7 @@ function loadTesseract(): Promise<any> {
     };
     script.onerror = () => {
       loader = null;
-      reject(new Error('OCR needs an internet connection the first time. Enter the value manually.'));
+      reject(new Error('OCR needs an internet connection the first time. Enter the values manually.'));
     };
     document.head.appendChild(script);
   });
@@ -75,95 +77,155 @@ function enqueue<T>(job: () => Promise<T>): Promise<T> {
   return run;
 }
 
+/** Otsu's method: picks a threshold that separates ink from paper. */
+function otsuThreshold(hist: Uint32Array, total: number): number {
+  let sum = 0;
+  for (let i = 0; i < 256; i++) sum += i * hist[i];
+  let sumB = 0;
+  let weightB = 0;
+  let best = 140;
+  let bestVariance = -1;
+  for (let t = 0; t < 256; t++) {
+    weightB += hist[t];
+    if (!weightB) continue;
+    const weightF = total - weightB;
+    if (!weightF) break;
+    sumB += t * hist[t];
+    const meanB = sumB / weightB;
+    const meanF = (sum - sumB) / weightF;
+    const between = weightB * weightF * (meanB - meanF) * (meanB - meanF);
+    if (between > bestVariance) {
+      bestVariance = between;
+      best = t;
+    }
+  }
+  return Math.max(70, Math.min(220, best));
+}
+
+interface Prepared {
+  gray: Blob;
+  binary: Blob;
+  inverted: Blob;
+  center: Blob;
+}
+
 /**
- * Phones produce 8–12 MP photos. Shrinking to a readable width and boosting
- * contrast makes recognition both faster and more accurate on receipts.
+ * Builds a few OCR-friendly versions of the photo up front. Contrast and
+ * binarisation rescue faded thermal bills; the inverted version handles white
+ * digits on a dark LCD; the centre crop makes small gauges legible.
  */
-async function preprocess(blob: Blob): Promise<Blob> {
-  const source: ImageBitmap | HTMLImageElement = await loadImage(blob);
+async function prepare(blob: Blob): Promise<Prepared> {
+  const source = await loadImage(blob);
   const width = 'width' in source ? source.width : 0;
   const height = 'height' in source ? source.height : 0;
   if (!width || !height) throw new Error('Could not read the photo.');
 
-  const maxSide = 1800;
+  const maxSide = 2000;
   const scale = Math.min(1, maxSide / Math.max(width, height));
+  const w = Math.max(1, Math.round(width * scale));
+  const h = Math.max(1, Math.round(height * scale));
+
   const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(width * scale));
-  canvas.height = Math.max(1, Math.round(height * scale));
+  canvas.width = w;
+  canvas.height = h;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('Could not prepare the photo.');
-  ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+  ctx.drawImage(source, 0, 0, w, h);
   if ('close' in source) source.close();
 
-  const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const image = ctx.getImageData(0, 0, w, h);
   const data = image.data;
-  for (let i = 0; i < data.length; i += 4) {
-    const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-    const boosted = Math.max(0, Math.min(255, (gray - 128) * 1.22 + 128));
+  const lum = new Uint8Array(w * h);
+  const hist = new Uint32Array(256);
+  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+    const value = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+    lum[p] = value;
+    hist[value]++;
+    const boosted = Math.max(0, Math.min(255, (value - 128) * 1.18 + 128));
     data[i] = boosted;
     data[i + 1] = boosted;
     data[i + 2] = boosted;
   }
-  ctx.putImageData(image, 0, 0);
+  const grayCanvas = document.createElement('canvas');
+  grayCanvas.width = w;
+  grayCanvas.height = h;
+  const grayCtx = grayCanvas.getContext('2d');
+  if (!grayCtx) throw new Error('Could not prepare the photo.');
+  grayCtx.putImageData(image, 0, 0);
 
-  return new Promise((resolve) => {
-    canvas.toBlob((result) => resolve(result ?? blob), 'image/jpeg', 0.92);
+  const threshold = otsuThreshold(hist, w * h);
+  const binary = grayCtx.createImageData(w, h);
+  const inverted = grayCtx.createImageData(w, h);
+  for (let p = 0, i = 0; p < lum.length; p++, i += 4) {
+    const ink = lum[p] <= threshold ? 0 : 255;
+    binary.data[i] = ink;
+    binary.data[i + 1] = ink;
+    binary.data[i + 2] = ink;
+    binary.data[i + 3] = 255;
+    inverted.data[i] = 255 - ink;
+    inverted.data[i + 1] = 255 - ink;
+    inverted.data[i + 2] = 255 - ink;
+    inverted.data[i + 3] = 255;
+  }
+  const binaryCanvas = document.createElement('canvas');
+  binaryCanvas.width = w;
+  binaryCanvas.height = h;
+  binaryCanvas.getContext('2d')?.putImageData(binary, 0, 0);
+  const invertedCanvas = document.createElement('canvas');
+  invertedCanvas.width = w;
+  invertedCanvas.height = h;
+  invertedCanvas.getContext('2d')?.putImageData(inverted, 0, 0);
+
+  // Centre crop: dashboard gauges are usually near the middle of the frame.
+  const cw = Math.round(w * 0.62);
+  const ch = Math.round(h * 0.62);
+  const cx = Math.round((w - cw) / 2);
+  const cy = Math.round((h - ch) / 2);
+  const centerScale = Math.min(2, 1400 / Math.max(cw, ch));
+  const centerCanvas = document.createElement('canvas');
+  centerCanvas.width = Math.max(1, Math.round(cw * centerScale));
+  centerCanvas.height = Math.max(1, Math.round(ch * centerScale));
+  const centerCtx = centerCanvas.getContext('2d');
+  if (centerCtx) {
+    centerCtx.imageSmoothingQuality = 'high';
+    centerCtx.drawImage(grayCanvas, cx, cy, cw, ch, 0, 0, centerCanvas.width, centerCanvas.height);
+  }
+
+  const [gray, bin, inv, center] = await Promise.all([
+    toBlob(grayCanvas, 'image/jpeg', 0.94),
+    toBlob(binaryCanvas, 'image/png'),
+    toBlob(invertedCanvas, 'image/png'),
+    toBlob(centerCanvas, 'image/jpeg', 0.94)
+  ]);
+  return { gray, binary: bin, inverted: inv, center };
+}
+
+function toBlob(canvas: HTMLCanvasElement, type: string, quality?: number): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => (blob ? resolve(blob) : reject(new Error('Could not prepare the photo.'))),
+      type,
+      quality
+    );
   });
 }
 
-async function loadImage(blob: Blob): Promise<ImageBitmap | HTMLImageElement> {
-  if (typeof createImageBitmap === 'function') {
-    try {
-      return await createImageBitmap(blob, { imageOrientation: 'from-image' } as ImageBitmapOptions);
-    } catch {
-      /* fall through to the <img> path */
-    }
-  }
-  const url = URL.createObjectURL(blob);
-  try {
-    const img = new Image();
-    img.decoding = 'async';
-    await new Promise<void>((resolve, reject) => {
-      img.onload = () => resolve();
-      img.onerror = () => reject(new Error('Could not read the photo.'));
-      img.src = url;
-    });
-    return img;
-  } finally {
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
-  }
-}
-
-async function recognize(
+async function recognizePass(
+  mode: OcrMode,
   blob: Blob,
-  options: { mode: OcrMode; onStatus?: (s: string) => void }
+  psm: number | string,
+  onStatus?: (s: string) => void
 ): Promise<{ text: string; confidence: number }> {
   return enqueue(async () => {
-    const worker = await getWorker(options.mode);
-    const digitsOnly = options.mode === 'digits';
-    activeStatus = options.onStatus ?? null;
+    const worker = await getWorker(mode);
+    activeStatus = onStatus ?? null;
     try {
-      options.onStatus?.('Preparing photo…');
-      let input = blob;
-      try {
-        input = await preprocess(blob);
-      } catch {
-        /* use the original image if preprocessing is unavailable */
-      }
-      await worker.setParameters(
-        digitsOnly
-          ? {
-              tessedit_char_whitelist: '',
-              preserve_interword_spaces: '1',
-              tessedit_pageseg_mode: 3
-            }
-          : {
-              tessedit_char_whitelist: '',
-              preserve_interword_spaces: '1',
-              tessedit_pageseg_mode: '4'
-            }
-      );
-      const result = await worker.recognize(input);
+      await worker.setParameters({
+        tessedit_char_whitelist: '',
+        preserve_interword_spaces: '1',
+        tessedit_pageseg_mode: psm
+      });
+      const result = await worker.recognize(blob);
       const text = String(result?.data?.text ?? '');
       const confidence = Number(result?.data?.confidence ?? 0);
       return { text, confidence: Number.isFinite(confidence) ? confidence : 0 };
@@ -173,7 +235,7 @@ async function recognize(
       } catch {
         /* ignore */
       }
-      workers.delete(options.mode);
+      workers.delete(mode);
       throw error;
     } finally {
       activeStatus = null;
@@ -324,20 +386,21 @@ export function parseBillDate(text: string): number | null {
   return date.getTime();
 }
 
+const NUM_TOKEN = '([0-9OoQIlSsB]{1,3}(?:[.,][0-9OoQIlSsB]{1,3})?)';
+
 export function parseLitres(text: string): number | null {
-  const token = '([0-9OoQ]{1,3}(?:[.,][0-9OoQ]{1,3})?)';
   const patterns = [
     new RegExp(
-      `(?:litres?|liters?|ltrs?|lts?|qty|quantity|volume|fuel\\s*qty)\\s*(?:\\(?\\s*(?:l|lt|ltr|litre|liter)s?\\s*\\)?)?\\s*[:.\\-]?\\s*${token}`,
+      `(?:litres?|liters?|ltrs?|lts?|qty|quantity|volume|filled|fuel\\s*(?:qty|quantity|volume|filled))\\b\\s*(?:\\(?\\s*(?:l|lt|ltr|litre|liter)s?\\s*\\)?)?\\s*[:.\\-]?\\s*${NUM_TOKEN}`,
       'gi'
     ),
-    new RegExp(`${token}\\s*(?:ltrs?|litres?|liters?|lts?)\\b`, 'gi'),
+    new RegExp(`${NUM_TOKEN}\\s*(?:ltrs?|litres?|liters?|lts?)\\b`, 'gi'),
     new RegExp(`([0-9]{1,3}(?:[.,][0-9]{1,2})?)\\s*l\\b`, 'gi')
   ];
   for (const re of patterns) {
     for (const match of text.matchAll(re)) {
       const n = parseNumber(match[1]);
-      if (n !== null && n >= 1 && n <= 200) return n;
+      if (n !== null && n >= 1 && n <= 250) return n;
     }
   }
   return null;
@@ -345,12 +408,18 @@ export function parseLitres(text: string): number | null {
 
 export function parseAmount(text: string): number | null {
   const re =
-    /(grand\s*total|total\s*amount|net\s*amount|bill\s*amount|amount\s*payable|payable|total|amount|amt)\s*[:.\-]?\s*([0-9OoQIlSsB]{1,3}(?:[.,][0-9OoQIlSsB]{1,3})*)/gi;
+    /(grand\s*total|total\s*amount|bill\s*amount|net\s*amount|amount\s*payable|fuel\s*amount|payable|purchase|total|amount|amt|value)\s*[:.\-]?\s*([0-9OoQIlSsB]{1,3}(?:[.,][0-9OoQIlSsB]{1,3})*)/gi;
   let best: { n: number; score: number } | null = null;
   for (const match of text.matchAll(re)) {
     const n = parseNumber(match[2]);
     if (n === null || n < 20 || n > 500000) continue;
-    const score = /grand/i.test(match[1]) ? 3 : /payable|net|amount|amt/i.test(match[1]) ? 2 : 1;
+    const score = /grand/i.test(match[1])
+      ? 4
+      : /total\s*amount|net|payable|bill\s*amount|fuel\s*amount/i.test(match[1])
+        ? 3
+        : /total|amount|amt|value|purchase/i.test(match[1])
+          ? 2
+          : 1;
     if (!best || score > best.score || (score === best.score && n > best.n)) best = { n, score };
   }
   if (best) return best.n;
@@ -366,11 +435,16 @@ export function parseAmount(text: string): number | null {
 }
 
 export function parsePricePerLitre(text: string): number | null {
-  const re =
-    /(?:rate|price(?:\s*(?:\/|per)\s*(?:l|lt|litre|liter))?|per\s*(?:l|lt|litre|liter)|r\s*\/\s*l|rs\s*\/\s*l)\s*[:.\-]?\s*([0-9OoQIlSsB]{2,4}(?:[.,][0-9OoQIlSsB]{1,3})?)/gi;
-  for (const match of text.matchAll(re)) {
-    const n = parseNumber(match[1]);
-    if (n !== null && n >= 10 && n <= 500) return n;
+  const patterns = [
+    /(?:unit\s*price|sale\s*rate|fuel\s*rate|rate|price)(?:\s*(?:\/|per)\s*(?:l|lt|ltr|litre|liter))?\s*[:.\-]?\s*([0-9OoQIlSsB]{2,4}(?:[.,][0-9OoQIlSsB]{1,3})?)/gi,
+    /(?:per\s*(?:l|lt|litre|liter)|r\s*\/\s*l|rs\s*\/\s*l|@|at)\s*[:.\-]?\s*([0-9OoQIlSsB]{2,4}(?:[.,][0-9OoQIlSsB]{1,3})?)/gi,
+    /([0-9OoQIlSsB]{2,4}(?:[.,][0-9OoQIlSsB]{1,3})?)\s*(?:\/\s*(?:l|lt|litre|liter)\b|per\s*(?:l|lt|litre|liter)\b)/gi
+  ];
+  for (const re of patterns) {
+    for (const match of text.matchAll(re)) {
+      const n = parseNumber(match[1]);
+      if (n !== null && n >= 10 && n <= 500) return n;
+    }
   }
   return null;
 }
@@ -402,13 +476,17 @@ export function parseStation(text: string): string | null {
 }
 
 export function parseFuelType(text: string): 'petrol' | 'diesel' | 'cng' | null {
-  if (/\bdiesel\b/i.test(text)) return 'diesel';
+  if (/\bdiesel\b|hi[\s-]*speed\s*diesel|turbo\s*jet/i.test(text)) return 'diesel';
   if (/\bcng\b|compressed\s*natural\s*gas/i.test(text)) return 'cng';
-  if (/\bpetrol\b|\bxp\s*9[05]\b|\bpower\s*petrol\b|\bpremium\s*petrol\b|\bspeed\b/i.test(text)) return 'petrol';
+  if (/\bpetrol\b|\bxp\s*9[05]\b|xtra\s*premium|power\s*petrol|premium\s*petrol|\bpower\b|\bspeed\b/i.test(text)) {
+    return 'petrol';
+  }
   return null;
 }
 
 export function parseVehicleReg(text: string): string | null {
+  const bh = text.match(/\b(\d{2})\s*BH\s*(\d{4})\s*([A-Z]{1,2})\b/i);
+  if (bh) return `${bh[1]} BH ${bh[2]} ${bh[3].toUpperCase()}`;
   const match = text.match(/\b([A-Z]{2})[\s.\-]?(\d{1,2})[\s.\-]?([A-Z]{1,3})[\s.\-]?(\d{4})\b/i);
   if (!match) return null;
   return `${match[1].toUpperCase()} ${match[2]} ${match[3].toUpperCase()} ${match[4]}`;
@@ -435,6 +513,10 @@ export interface BillFields {
   vehicleReg: string | null;
 }
 
+function plausibleRate(value: number): boolean {
+  return value >= 40 && value <= 300;
+}
+
 export function parseBillText(raw: string): BillFields {
   const text = normalize(raw);
   const flat = text.replace(/\s+/g, ' ');
@@ -442,34 +524,52 @@ export function parseBillText(raw: string): BillFields {
   let amount = parseAmount(text) ?? parseAmount(flat);
   let pricePerL = parsePricePerLitre(text) ?? parsePricePerLitre(flat);
 
-  // Cross-check the trio: bills sometimes print the rate twice and the total once.
+  // A bill row like "PETROL 40.00 100.00 4,000.00" has no labels. Use the
+  // line that names a fuel, then check which number makes rate = amount ÷ litres.
+  if (litres === null && amount !== null) {
+    const lines = text.split('\n');
+    const fuelLines = lines.filter((line) => /(petrol|diesel|cng|fuel|xp\s*9|speed|power|turbo)/i.test(line));
+    for (const line of fuelLines) {
+      const candidates: number[] = [];
+      for (const match of line.matchAll(/(\d{1,3}[.,]\d{1,3})(?![\d])/g)) {
+        const n = parseNumber(match[1]);
+        if (n !== null && n >= 1 && n <= 250) candidates.push(n);
+      }
+      const plausible = candidates
+        .map((n) => ({ n, rate: amount! / n }))
+        .filter((entry) => plausibleRate(entry.rate))
+        .sort((a, b) => Math.abs(a.rate - 100) - Math.abs(b.rate - 100));
+      if (plausible.length && plausible[0].n !== pricePerL) {
+        litres = round2(plausible[0].n);
+        break;
+      }
+    }
+    if (litres === null) {
+      const candidates: number[] = [];
+      for (const match of flat.matchAll(/(\d{1,3}[.,]\d{1,3})(?![\d])/g)) {
+        const before = flat[(match.index ?? 0) - 1];
+        if (before && /[\d.]/.test(before)) continue;
+        const n = parseNumber(match[1]);
+        if (n !== null && n >= 1 && n <= 250) candidates.push(n);
+      }
+      const plausible = candidates
+        .map((n) => ({ n, rate: amount! / n }))
+        .filter((entry) => plausibleRate(entry.rate))
+        .sort((a, b) => Math.abs(a.rate - 100) - Math.abs(b.rate - 100));
+      if (plausible.length) litres = round2(plausible[0].n);
+    }
+  }
+
+  // Cross-check the trio: a misread total is more common than a misread rate.
   if (pricePerL !== null && litres !== null) {
     const expected = pricePerL * litres;
     if (amount === null) amount = round2(expected);
-    else if (Math.abs(amount - pricePerL) < 1 && expected > 50) amount = round2(expected);
     else if (amount < expected * 0.5 || amount > expected * 2) amount = round2(expected);
   }
-
-  // Column-style bills ("PETROL 40.00 100.00 4000.00") do not label litres.
-  if (litres === null && amount !== null) {
-    const candidates: number[] = [];
-    for (const match of flat.matchAll(/(\d{1,3}[.,]\d{1,3})(?![\d])/g)) {
-      const before = flat[(match.index ?? 0) - 1];
-      if (before && /[\d.]/.test(before)) continue;
-      const n = parseNumber(match[1]);
-      if (n !== null && n >= 1 && n <= 200) candidates.push(n);
-    }
-    const plausible = candidates
-      .map((n) => ({ n, rate: amount / n }))
-      .filter((entry) => entry.rate >= 40 && entry.rate <= 300)
-      .sort((a, b) => Math.abs(a.rate - 100) - Math.abs(b.rate - 100));
-    if (plausible.length) litres = round2(plausible[0].n);
-  }
-
   if (pricePerL === null && amount !== null && litres !== null && litres > 0) pricePerL = round2(amount / litres);
   if (litres === null && pricePerL !== null && amount !== null && pricePerL > 0) {
     const value = amount / pricePerL;
-    if (value >= 1 && value <= 200) litres = round2(value);
+    if (value >= 1 && value <= 250) litres = round2(value);
   }
 
   return {
@@ -505,16 +605,96 @@ export async function readOdometer(
   blob: Blob,
   onStatus?: (s: string) => void
 ): Promise<{ value: number | null; text: string; confidence: number }> {
-  onStatus?.('Starting scanner…');
-  const { text, confidence } = await recognize(blob, { mode: 'digits', onStatus });
-  return { value: parseOdometerText(text), text, confidence };
+  onStatus?.('Enhancing photo…');
+  const prep = await prepare(blob);
+  const passes: { blob: Blob; psm: number; label: string }[] = [
+    { blob: prep.gray, psm: 3, label: 'whole frame' },
+    { blob: prep.gray, psm: 6, label: 'reading' },
+    { blob: prep.binary, psm: 6, label: 'sharpened' },
+    { blob: prep.center, psm: 6, label: 'centre' },
+    { blob: prep.inverted, psm: 6, label: 'inverted' }
+  ];
+
+  const results: { value: number; text: string; confidence: number }[] = [];
+  let lastText = '';
+  let lastConfidence = 0;
+  for (const pass of passes) {
+    onStatus?.(`Reading odometer (${pass.label})…`);
+    const { text, confidence } = await recognizePass('digits', pass.blob, pass.psm, onStatus);
+    lastText = text;
+    lastConfidence = confidence;
+    const value = parseOdometerText(text);
+    if (value !== null) {
+      results.push({ value, text, confidence });
+      if (confidence >= 82) break;
+    }
+  }
+
+  if (!results.length) {
+    return { value: null, text: lastText, confidence: lastConfidence };
+  }
+  results.sort((a, b) => b.confidence - a.confidence || String(b.value).length - String(a.value).length);
+  const best = results[0];
+  return { value: best.value, text: best.text, confidence: best.confidence };
+}
+
+function billScore(fields: BillFields): number {
+  let score = 0;
+  if (fields.amount !== null) score += 3;
+  if (fields.litres !== null) score += 2;
+  if (fields.pricePerL !== null) score += 2;
+  if (fields.date !== null) score += 2;
+  if (fields.station !== null) score += 1;
+  if (fields.fuelType !== null) score += 1;
+  if (fields.odo !== null) score += 1;
+  if (fields.vehicleReg !== null) score += 1;
+  return score;
+}
+
+function keyFields(fields: BillFields): number {
+  return [fields.amount, fields.litres, fields.pricePerL, fields.date].filter((v) => v !== null).length;
 }
 
 export async function readBill(
   blob: Blob,
   onStatus?: (s: string) => void
 ): Promise<{ fields: BillFields; text: string; confidence: number }> {
-  onStatus?.('Starting scanner…');
-  const { text, confidence } = await recognize(blob, { mode: 'bill', onStatus });
-  return { fields: parseBillText(text), text, confidence };
+  onStatus?.('Enhancing photo…');
+  const prep = await prepare(blob);
+  const passes: { blob: Blob; psm: number | string; label: string }[] = [
+    { blob: prep.gray, psm: '4', label: 'layout' },
+    { blob: prep.binary, psm: '6', label: 'sharpened' },
+    { blob: prep.gray, psm: '3', label: 'full page' },
+    { blob: prep.inverted, psm: '6', label: 'inverted' }
+  ];
+
+  const results: { fields: BillFields; text: string; confidence: number; score: number }[] = [];
+  for (const pass of passes) {
+    onStatus?.(`Reading bill (${pass.label})…`);
+    const { text, confidence } = await recognizePass('bill', pass.blob, pass.psm, onStatus);
+    const fields = parseBillText(text);
+    results.push({ fields, text, confidence, score: billScore(fields) });
+    if (keyFields(fields) === 4 && confidence >= 60) break;
+    if (billScore(fields) >= 11) break;
+  }
+
+  results.sort((a, b) => b.score - a.score || b.confidence - a.confidence);
+  const best = results[0];
+  const merged: BillFields = { ...best.fields };
+  for (const result of results.slice(1)) {
+    if (merged.litres === null) merged.litres = result.fields.litres;
+    if (merged.amount === null) merged.amount = result.fields.amount;
+    if (merged.pricePerL === null) merged.pricePerL = result.fields.pricePerL;
+    if (merged.date === null) merged.date = result.fields.date;
+    if (merged.station === null) merged.station = result.fields.station;
+    if (merged.fuelType === null) merged.fuelType = result.fields.fuelType;
+    if (merged.odo === null) merged.odo = result.fields.odo;
+    if (merged.vehicleReg === null) merged.vehicleReg = result.fields.vehicleReg;
+  }
+
+  const text =
+    results.length > 1
+      ? results.map((result, i) => `--- pass ${i + 1} ---\n${result.text.trim()}`).join('\n\n')
+      : best.text;
+  return { fields: merged, text, confidence: best.confidence };
 }
