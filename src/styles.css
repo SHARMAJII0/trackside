@@ -1154,6 +1154,64 @@ button.list-row:hover {
   color: var(--muted);
 }
 
+.scan-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.detected-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.detected-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--bg-soft);
+}
+
+.detected-row.filled {
+  border-color: rgba(34, 197, 94, 0.28);
+}
+
+.detected-label {
+  flex: 0 0 84px;
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--muted);
+}
+
+.detected-value {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.86rem;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.detected-row .badge {
+  flex: none;
+  margin-left: 0;
+}
+
+.detected-row .btn {
+  flex: none;
+  padding: 4px 10px;
+}
+
+.detected-meta {
+  margin: -2px 0 10px;
+}
+
 .preview-card {
   border-color: rgba(34, 197, 94, 0.35);
 }
